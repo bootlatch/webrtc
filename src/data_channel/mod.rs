@@ -127,47 +127,7 @@ impl RTCDataChannel {
                 }
             }
 
-            let channel_type;
-            let reliability_parameter;
-
-            match (self.max_retransmits, self.max_packet_lifetime) {
-                (None, None) => {
-                    reliability_parameter = 0u32;
-                    if self.ordered {
-                        channel_type = ChannelType::Reliable;
-                    } else {
-                        channel_type = ChannelType::ReliableUnordered;
-                    }
-                }
-
-                (Some(max_retransmits), _) => {
-                    reliability_parameter = max_retransmits as u32;
-                    if self.ordered {
-                        channel_type = ChannelType::PartialReliableRexmit;
-                    } else {
-                        channel_type = ChannelType::PartialReliableRexmitUnordered;
-                    }
-                }
-
-                (None, Some(max_packet_lifetime)) => {
-                    reliability_parameter = max_packet_lifetime as u32;
-                    if self.ordered {
-                        channel_type = ChannelType::PartialReliableTimed;
-                    } else {
-                        channel_type = ChannelType::PartialReliableTimedUnordered;
-                    }
-                }
-            }
-
-            let cfg = data::data_channel::Config {
-                channel_type,
-                priority: data::message::message_channel_open::CHANNEL_PRIORITY_NORMAL,
-                reliability_parameter,
-                label: self.label.clone(),
-                protocol: self.protocol.clone(),
-                negotiated: self.negotiated,
-                max_message_size: association.max_message_size(),
-            };
+            let cfg = self.channel_config(association.max_message_size());
 
             if !self.negotiated {
                 self.id.store(
@@ -180,24 +140,124 @@ impl RTCDataChannel {
                 );
             }
 
-            let dc = data::data_channel::DataChannel::dial(&association, self.id(), cfg).await?;
-
-            // buffered_amount_low_threshold and on_buffered_amount_low might be set earlier
-            dc.set_buffered_amount_low_threshold(
-                self.buffered_amount_low_threshold.load(Ordering::SeqCst),
-            );
+            let dc = match data::data_channel::DataChannel::dial(&association, self.id(), cfg).await
             {
-                let mut on_buffered_amount_low = self.on_buffered_amount_low.lock().await;
-                if let Some(f) = on_buffered_amount_low.take() {
-                    dc.on_buffered_amount_low(f);
+                Ok(dc) => dc,
+                // The remote's first message on this negotiated channel arrived before this
+                // side opened it, so the association made the stream an incoming one. The
+                // accept loop hands that stream to this channel instead
+                // (`RTCSctpTransport::accept_data_channels`, `attach_remote_stream`).
+                Err(data::Error::Sctp(sctp::Error::ErrStreamAlreadyExist)) if self.negotiated => {
+                    log::debug!(
+                        "negotiated data channel {} was opened by the remote first",
+                        self.id()
+                    );
+                    return Ok(());
                 }
-            }
+                Err(err) => return Err(err.into()),
+            };
 
-            self.handle_open(Arc::new(dc)).await;
+            self.attach(dc).await;
 
             Ok(())
         } else {
             Err(Error::ErrSCTPNotEstablished)
+        }
+    }
+
+    /// Takes `stream`, which the remote opened on this negotiated channel's id before this side
+    /// opened the channel, as this channel's stream; returns whether it did.
+    ///
+    /// The remote may send on a negotiated channel as soon as its side is open, and its first
+    /// message can arrive between the SCTP association coming up and `open` running here. The
+    /// association then creates the stream as an incoming one, `open` fails with
+    /// `ErrStreamAlreadyExist`, and the accept loop would read the message as a DCEP open and
+    /// stop (webrtc-rs/webrtc#821). Only a negotiated channel with that id that is still
+    /// connecting and has no stream yet takes it, so a closed channel never swallows a later
+    /// stream that reuses the id.
+    pub(crate) async fn attach_remote_stream(
+        &self,
+        stream: &Arc<sctp::stream::Stream>,
+        max_message_size: u32,
+    ) -> Result<bool> {
+        if !self.negotiated
+            || self.id() != stream.stream_identifier()
+            || self.ready_state() != RTCDataChannelState::Connecting
+            || self.data_channel.lock().await.is_some()
+        {
+            return Ok(false);
+        }
+        stream.set_default_payload_type(
+            sctp::chunk::chunk_payload_data::PayloadProtocolIdentifier::Binary,
+        );
+        // Negotiated: no DCEP open is sent, the stream is only wrapped.
+        let dc = data::data_channel::DataChannel::client(
+            Arc::clone(stream),
+            self.channel_config(max_message_size),
+        )
+        .await?;
+        self.attach(dc).await;
+        Ok(true)
+    }
+
+    /// Makes `dc` this channel's open data channel.
+    async fn attach(&self, dc: data::data_channel::DataChannel) {
+        // buffered_amount_low_threshold and on_buffered_amount_low might be set earlier
+        dc.set_buffered_amount_low_threshold(
+            self.buffered_amount_low_threshold.load(Ordering::SeqCst),
+        );
+        {
+            let mut on_buffered_amount_low = self.on_buffered_amount_low.lock().await;
+            if let Some(f) = on_buffered_amount_low.take() {
+                dc.on_buffered_amount_low(f);
+            }
+        }
+
+        self.handle_open(Arc::new(dc)).await;
+    }
+
+    /// The configuration of this channel's SCTP side.
+    fn channel_config(&self, max_message_size: u32) -> data::data_channel::Config {
+        let channel_type;
+        let reliability_parameter;
+
+        match (self.max_retransmits, self.max_packet_lifetime) {
+            (None, None) => {
+                reliability_parameter = 0u32;
+                if self.ordered {
+                    channel_type = ChannelType::Reliable;
+                } else {
+                    channel_type = ChannelType::ReliableUnordered;
+                }
+            }
+
+            (Some(max_retransmits), _) => {
+                reliability_parameter = max_retransmits as u32;
+                if self.ordered {
+                    channel_type = ChannelType::PartialReliableRexmit;
+                } else {
+                    channel_type = ChannelType::PartialReliableRexmitUnordered;
+                }
+            }
+
+            (None, Some(max_packet_lifetime)) => {
+                reliability_parameter = max_packet_lifetime as u32;
+                if self.ordered {
+                    channel_type = ChannelType::PartialReliableTimed;
+                } else {
+                    channel_type = ChannelType::PartialReliableTimedUnordered;
+                }
+            }
+        }
+
+        data::data_channel::Config {
+            channel_type,
+            priority: data::message::message_channel_open::CHANNEL_PRIORITY_NORMAL,
+            reliability_parameter,
+            label: self.label.clone(),
+            protocol: self.protocol.clone(),
+            negotiated: self.negotiated,
+            max_message_size,
         }
     }
 

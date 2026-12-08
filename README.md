@@ -1,3 +1,33 @@
+# webrtc 0.17.4 with a fix for negotiated data channels (bootlatch)
+
+The published `webrtc` 0.17.4 crate (the first commit on this branch: the crates.io tree,
+published from webrtc-rs/webrtc `e3bc8a6`, path `webrtc`), plus one change, first made on
+0.17.3 (branch `aura/webrtc-0.17.3`). bootlatch uses it through `[patch.crates-io]` until it
+moves to a webrtc release that has the fix; upstream closed webrtc-rs/webrtc#821 for 0.17.x
+and points to the rewrite in 0.20.
+
+The change: the remote's first message on a negotiated data channel can arrive before this
+side opens the channel, in the window between the SCTP association coming up and
+`RTCDataChannel::open`. The association then creates the stream as an incoming one, `open`
+fails with `ErrStreamAlreadyExist` (only logged), and the accept loop reads the message as a
+DCEP open, fails and stops, so the channel never opens and no later channel is accepted
+(webrtc-rs/webrtc#821). libp2p's webrtc-direct sends its Noise handshake on negotiated channel
+0, so on a busy machine a dial hung until libp2p-webrtc's limit for the data channel
+(bootlatch/bootlatch#321).
+
+Now the accept loop hands such a stream to the negotiated channel registered with its id that
+is still connecting and has no stream yet (`RTCDataChannel::attach_remote_stream`, called from
+`RTCSctpTransport::accept_data_channels`, which reads the registered channels when the stream
+arrives instead of a list taken at its start), and `open` leaves a negotiated channel to that
+path when the stream already exists. A closed channel never takes a stream, so a later channel
+that reuses the id is not swallowed. Test:
+`test_data_channel_negotiated_message_before_local_open` in
+`src/data_channel/data_channel_test.rs`, which holds the channel's lock so that `open` runs
+only after the remote's message arrived (it fails on 0.17.3 as published). Not proposed
+upstream.
+
+---
+
 <h1 align="center">
  <a href="https://webrtc.rs"><img src="https://raw.githubusercontent.com/webrtc-rs/webrtc/master/doc/webrtc.rs.png" alt="WebRTC.rs"></a>
  <br>

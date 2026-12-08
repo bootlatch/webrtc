@@ -243,29 +243,52 @@ impl RTCSctpTransport {
         drop(dcs);
 
         loop {
-            let dc = tokio::select! {
+            // `DataChannel::accept`, split so that a stream of a negotiated channel registered
+            // here is taken by that channel before anything reads it.
+            let stream = tokio::select! {
                 _ = param.notify_rx.notified() => break,
-                result = DataChannel::accept(
-                    &param.sctp_association,
-                    data::data_channel::Config {
-                        max_message_size: param.sctp_association.max_message_size(),
-                        ..data::data_channel::Config::default()
-                    },
-                    &existing_data_channels,
-                ) => {
-                    match result {
-                        Ok(dc) => dc,
-                        Err(err) => {
-                            if data::Error::ErrStreamClosed == err {
-                                log::error!("Failed to accept data channel: {err}");
-                                if let Some(handler) = &*param.on_error_handler.load() {
-                                    let mut f = handler.lock().await;
-                                    f(err.into()).await;
-                                }
-                            }
-                            break;
+                stream = param.sctp_association.accept_stream() => stream,
+            };
+            let result = match stream {
+                None => Err(data::Error::ErrStreamClosed),
+                Some(stream) => {
+                    if Self::attach_to_negotiated(&param, &stream).await {
+                        continue;
+                    }
+                    match existing_data_channels
+                        .iter()
+                        .find(|ch| ch.stream_identifier() == stream.stream_identifier())
+                    {
+                        // `DataChannel::accept` also sets the payload type of the channel's
+                        // stream; `dial` opened it with that type already.
+                        Some(ch) => Ok(ch.as_ref().clone()),
+                        None => {
+                            stream.set_default_payload_type(
+                                sctp::chunk::chunk_payload_data::PayloadProtocolIdentifier::Binary,
+                            );
+                            DataChannel::server(
+                                stream,
+                                data::data_channel::Config {
+                                    max_message_size: param.sctp_association.max_message_size(),
+                                    ..data::data_channel::Config::default()
+                                },
+                            )
+                            .await
                         }
                     }
+                }
+            };
+            let dc = match result {
+                Ok(dc) => dc,
+                Err(err) => {
+                    if data::Error::ErrStreamClosed == err {
+                        log::error!("Failed to accept data channel: {err}");
+                        if let Some(handler) = &*param.on_error_handler.load() {
+                            let mut f = handler.lock().await;
+                            f(err.into()).await;
+                        }
+                    }
+                    break;
                 }
             };
 
@@ -334,6 +357,34 @@ impl RTCSctpTransport {
                 param.data_channels_opened.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+
+    /// Hands `stream` to the negotiated channel registered with its id that has no stream yet,
+    /// if there is one (see `RTCDataChannel::attach_remote_stream`). The channels are read at
+    /// the moment the stream arrives, not from the list taken when the loop started: such a
+    /// channel is registered before the association is up but opened only after it.
+    async fn attach_to_negotiated(
+        param: &AcceptDataChannelParams,
+        stream: &Arc<sctp::stream::Stream>,
+    ) -> bool {
+        let data_channels = param.data_channels.lock().await.clone();
+        for data_channel in data_channels {
+            match data_channel
+                .attach_remote_stream(stream, param.sctp_association.max_message_size())
+                .await
+            {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(err) => {
+                    log::warn!(
+                        "failed to attach stream {} to its negotiated data channel: {err}",
+                        stream.stream_identifier()
+                    );
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// on_error sets an event handler which is invoked when

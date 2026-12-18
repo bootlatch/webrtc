@@ -1814,10 +1814,28 @@ impl AssociationInternal {
             for id in &p.stream_identifiers {
                 if let Some(s) = self.streams.get(id) {
                     let stream_identifier = s.stream_identifier;
-                    if respond {
-                        sis_to_reset.push(*id);
-                    }
+                    // Shut the stream's write side first: a write still on its way to the
+                    // pending queue then fails instead of landing behind the reset.
                     self.unregister_stream(stream_identifier);
+                    if respond {
+                        // RFC 8831 6.7, RFC 6525 5.1.2 A3: data written to the stream before
+                        // now goes out before this side's reset. If any is still pending, queue
+                        // the reset behind it, as `Stream::shutdown` does, so that its Sender's
+                        // Last Assigned TSN covers the data. Sent above it, the data would land
+                        // on the next stream the peer opens with this id.
+                        match self.pending_queue.try_push_answer_reset(stream_identifier) {
+                            Some(false) => sis_to_reset.push(*id),
+                            Some(true) => self.awake_write_loop(),
+                            None => {
+                                let pending_queue = Arc::clone(&self.pending_queue);
+                                let awake_write_loop_ch = Arc::clone(&self.awake_write_loop_ch);
+                                tokio::spawn(async move {
+                                    pending_queue.push_answer_reset(stream_identifier).await;
+                                    let _ = awake_write_loop_ch.try_send(());
+                                });
+                            }
+                        }
+                    }
                 }
             }
             self.reconfig_requests

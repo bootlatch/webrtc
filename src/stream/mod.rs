@@ -537,7 +537,16 @@ impl Stream {
         }
 
         // NOTE: append is used here instead of push in order to prevent chunks interlacing.
-        self.pending_queue.append(chunks).await;
+        let len: usize = chunks.iter().map(|c| c.user_data.len()).sum();
+        if !self
+            .pending_queue
+            .append_unless_closed(chunks, &self.write_shutdown)
+            .await
+        {
+            // The peer reset the stream after `prepare_write` checked it.
+            self.buffered_amount.fetch_sub(len, Ordering::SeqCst);
+            return Err(Error::ErrStreamClosed);
+        }
 
         self.awake_write_loop();
         Ok(())

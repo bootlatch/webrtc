@@ -2746,3 +2746,78 @@ async fn test_assoc_reset_after_unread_message_still_reads_message() -> Result<(
     close_association_pair(&br, a0, a1).await;
     Ok(())
 }
+
+/// The peer resets a stream (a data channel close) while messages written to it are still in
+/// this side's pending queue. This side answers with its own Outgoing SSN Reset Request
+/// (RFC 8831 6.7), whose Sender's Last Assigned TSN must cover that data (RFC 6525 5.1.2 A3):
+/// data sent above it belongs, at the receiver, to the stream after the reset, so the next data
+/// channel the peer opens on the same id receives an old message. A browser reuses the id of a
+/// closed channel for its next one (bootlatch/bootlatch#627). Test after the one in
+/// webrtc-rs/webrtc#961, which reports the same defect.
+#[tokio::test]
+async fn test_assoc_reset_answer_waits_for_queued_data() -> Result<()> {
+    const SI: u16 = 1;
+    // 0xAA marks the data written before the reset.
+    let msg = Bytes::from(vec![0xAAu8; 4000]);
+
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let recorder = Arc::new(RecordingConn {
+        inner: Arc::new(cb),
+        sent: std::sync::Mutex::new(vec![]),
+    });
+    let (a0, mut a1) =
+        create_new_association_pair(&br, Arc::new(ca), recorder.clone(), AckMode::NoDelay, 0)
+            .await?;
+    let (s0, s1) = establish_session_pair(&br, &a0, &mut a1, SI).await?;
+    recorder.sent.lock().unwrap().clear();
+
+    // Several congestion windows: most of it is still pending when a0's reset arrives.
+    for _ in 0..8 {
+        s1.write_sctp(&msg, PayloadProtocolIdentifier::Binary)
+            .await?;
+    }
+    s0.shutdown(Shutdown::Both).await?;
+
+    for i in 0..500 {
+        br.process().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if i >= 50 && a1.association_internal.lock().await.buffered_amount() == 0 {
+            break;
+        }
+    }
+
+    let sent = recorder.sent.lock().unwrap().clone();
+    let mut chunks = vec![];
+    for raw in &sent {
+        chunks.extend(Packet::unmarshal(raw)?.chunks);
+    }
+    let answer_last_tsn = chunks
+        .iter()
+        .filter_map(|c| c.as_any().downcast_ref::<ChunkReconfig>())
+        .flat_map(|r| [&r.param_a, &r.param_b])
+        .flatten()
+        .filter_map(|p| p.as_any().downcast_ref::<ParamOutgoingResetRequest>())
+        .find(|req| req.stream_identifiers.contains(&SI))
+        .map(|req| req.sender_last_tsn)
+        .expect("a1 never reset its outgoing stream (RFC 8831 6.7)");
+    let mut sent_above: Vec<(u32, u16)> = chunks
+        .iter()
+        .filter_map(|c| c.as_any().downcast_ref::<ChunkPayloadData>())
+        .filter(|d| {
+            d.stream_identifier == SI
+                && d.user_data.first() == Some(&0xAA)
+                && sna32gt(d.tsn, answer_last_tsn)
+        })
+        .map(|d| (d.tsn, d.stream_sequence_number))
+        .collect();
+    sent_above.sort_unstable();
+    sent_above.dedup();
+    close_association_pair(&br, a0, a1).await;
+
+    assert!(
+        sent_above.is_empty(),
+        "data written before the reset was sent above the answer's Sender's Last Assigned \
+         TSN {answer_last_tsn} (tsn, ssn): {sent_above:?}"
+    );
+    Ok(())
+}

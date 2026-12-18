@@ -74,6 +74,40 @@ impl PendingQueue {
         if handled.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.push_reset_marker(stream_identifier);
+    }
+
+    /// Queues the reset marker for the answer to the peer's reset of `stream_identifier` behind
+    /// the data already written to that stream (RFC 8831 6.7, RFC 6525 5.1.2 A3), without
+    /// waiting: the caller holds the association lock, which the write loop needs to free the
+    /// permits a writer holding this queue's lock may wait for.
+    ///
+    /// `Some(true)`: data of the stream is queued and the marker is behind it. `Some(false)`:
+    /// nothing of the stream is queued, answer at once. `None`: a writer holds the lock, queue
+    /// the marker with [`PendingQueue::push_answer_reset`] instead.
+    pub(crate) fn try_push_answer_reset(&self, stream_identifier: u16) -> Option<bool> {
+        let _sem_lock = self.semaphore_lock.try_lock().ok()?;
+        let queued = self
+            .ordered_queue
+            .read()
+            .iter()
+            .chain(self.unordered_queue.read().iter())
+            .any(|c| c.stream_identifier == stream_identifier);
+        if queued {
+            self.push_reset_marker(stream_identifier);
+        }
+        Some(queued)
+    }
+
+    /// Queues the reset marker for the answer to the peer's reset of `stream_identifier` behind
+    /// everything queued once the lock is free (see [`PendingQueue::try_push_answer_reset`]).
+    pub(crate) async fn push_answer_reset(&self, stream_identifier: u16) {
+        let _sem_lock = self.semaphore_lock.lock().await;
+        self.push_reset_marker(stream_identifier);
+    }
+
+    /// Assumes that the semaphore_lock is held.
+    fn push_reset_marker(&self, stream_identifier: u16) {
         self.ordered_queue.write().push_back(ChunkPayloadData {
             stream_identifier,
             beginning_fragment: true,
@@ -112,16 +146,39 @@ impl PendingQueue {
     ///
     /// If it's a mix of unordered and ordered chunks.
     pub(crate) async fn append(&self, chunks: Vec<ChunkPayloadData>) {
+        self.append_unless_closed(chunks, &AtomicBool::new(false))
+            .await;
+    }
+
+    /// Appends chunks to the back of the pending queue unless `closed` (the stream's write
+    /// shutdown) is set once this queue's lock is held. Returns whether they were appended.
+    ///
+    /// A reset of the stream by the peer sets `closed` before it queues its answer's marker
+    /// under the same lock, so a write that passed the stream's own check just before that
+    /// lands in front of the marker or not at all, never behind it on a stream id the peer may
+    /// reuse.
+    ///
+    /// # Panics
+    ///
+    /// If it's a mix of unordered and ordered chunks.
+    pub(crate) async fn append_unless_closed(
+        &self,
+        chunks: Vec<ChunkPayloadData>,
+        closed: &AtomicBool,
+    ) -> bool {
         if chunks.is_empty() {
-            return;
+            return true;
         }
 
         let total_user_data_len = chunks.iter().fold(0, |acc, c| acc + c.user_data.len());
 
         if total_user_data_len >= QUEUE_APPEND_LARGE {
-            self.append_large(chunks).await
+            self.append_large(chunks, closed).await
         } else {
             let _sem_lock = self.semaphore_lock.lock().await;
+            if closed.load(Ordering::SeqCst) {
+                return false;
+            }
             let permits = self
                 .semaphore
                 .acquire_many(total_user_data_len as u32)
@@ -129,13 +186,17 @@ impl PendingQueue {
             // unwrap ok because we never close the semaphore unless we have dropped self
             permits.unwrap().forget();
             self.append_unlimited(chunks, total_user_data_len);
+            true
         }
     }
 
     // If this is a very large message we append chunks one by one to allow progress while we are appending
-    async fn append_large(&self, chunks: Vec<ChunkPayloadData>) {
+    async fn append_large(&self, chunks: Vec<ChunkPayloadData>, closed: &AtomicBool) -> bool {
         // lock this for the whole duration
         let _sem_lock = self.semaphore_lock.lock().await;
+        if closed.load(Ordering::SeqCst) {
+            return false;
+        }
 
         for chunk in chunks.into_iter() {
             let user_data_len = chunk.user_data.len();
@@ -153,6 +214,7 @@ impl PendingQueue {
             self.n_bytes.fetch_add(user_data_len, Ordering::SeqCst);
             self.queue_len.fetch_add(1, Ordering::SeqCst);
         }
+        true
     }
 
     /// Assumes that A) enough permits have been acquired and forget from the semaphore and that the semaphore_lock is held

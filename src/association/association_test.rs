@@ -2821,3 +2821,55 @@ async fn test_assoc_reset_answer_waits_for_queued_data() -> Result<()> {
     );
     Ok(())
 }
+
+/// This side closes a stream and the peer answers with its own reset (RFC 8831 6.7). That
+/// answer must not be answered again: the peer frees the id once both directions are reset and
+/// may reuse it at once, so a second reset from this side would reset the peer's next stream on
+/// that id (bootlatch/bootlatch#627).
+#[tokio::test]
+async fn test_assoc_no_answer_to_the_answer_of_own_reset() -> Result<()> {
+    const SI: u16 = 1;
+
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let recorder = Arc::new(RecordingConn {
+        inner: Arc::new(ca),
+        sent: std::sync::Mutex::new(vec![]),
+    });
+    let (a0, mut a1) =
+        create_new_association_pair(&br, recorder.clone(), Arc::new(cb), AckMode::NoDelay, 0)
+            .await?;
+    let (s0, _s1) = establish_session_pair(&br, &a0, &mut a1, SI).await?;
+    recorder.sent.lock().unwrap().clear();
+
+    s0.shutdown(Shutdown::Both).await?;
+    for _ in 0..100 {
+        br.process().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let sent = recorder.sent.lock().unwrap().clone();
+    let mut resets = vec![];
+    for raw in &sent {
+        for c in Packet::unmarshal(raw)?.chunks {
+            if let Some(r) = c.as_any().downcast_ref::<ChunkReconfig>() {
+                for p in [&r.param_a, &r.param_b].into_iter().flatten() {
+                    if let Some(req) = p.as_any().downcast_ref::<ParamOutgoingResetRequest>() {
+                        if req.stream_identifiers.contains(&SI) {
+                            resets.push(req.reconfig_request_sequence_number);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A retransmission repeats the request with the same sequence number.
+    resets.dedup();
+    close_association_pair(&br, a0, a1).await;
+
+    assert_eq!(
+        resets.len(),
+        1,
+        "a0 reset stream {SI} more than once (request sequence numbers): {resets:?}"
+    );
+    Ok(())
+}

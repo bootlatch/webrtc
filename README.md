@@ -23,12 +23,21 @@ passed `prepare_write` just before the reset is checked again under the queue's 
 behind the answer. The answer queued this way carries no Re-configuration Response Sequence
 Number; the separate Reconfiguration Response still answers the peer's request.
 
-Test: `test_assoc_reset_answer_waits_for_queued_data` in
-`src/association/association_test.rs`, after the one in webrtc-rs/webrtc#961 (fails on 0.17.4
-as published, 0 of 30 runs pass; 30 of 30 with the change). `cargo test --lib` otherwise as
-on 0.17.4: `fuzz_artifact_test` fails because the published crate has no fuzz artifacts, and
+A request for a stream this side already reset itself (`Stream::shutdown` queued or sent its
+reset, `reset_handled`) is the peer's answer to that reset and gets no answer of its own.
+0.17.4 answered it with a second reset, which the peer could receive after it had already
+reused the id.
+
+Tests in `src/association/association_test.rs`: `test_assoc_reset_answer_waits_for_queued_data`,
+after the one in webrtc-rs/webrtc#961 (0 of 30 runs pass on 0.17.4 as published, 30 of 30 with
+the change), and `test_assoc_no_answer_to_the_answer_of_own_reset` (fails on 0.17.4, 3 of 3
+runs, passes 20 of 20 with the change). `cargo test --lib` otherwise as on 0.17.4:
+`fuzz_artifact_test` fails because the published crate has no fuzz artifacts, and
 `test_assoc_unreliable_rexmit_unordered_fragment` failed once in 25 full runs both with and
 without the change.
+
+The branch is `bootlatch/webrtc-sctp-0.17.4`, without the old project name the other fork
+branches still carry.
 
 ---
 

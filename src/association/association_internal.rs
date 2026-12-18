@@ -1814,10 +1814,14 @@ impl AssociationInternal {
             for id in &p.stream_identifiers {
                 if let Some(s) = self.streams.get(id) {
                     let stream_identifier = s.stream_identifier;
+                    // Set once this side's own reset of the stream is queued or sent
+                    // (`Stream::shutdown`): the peer's request then is its answer to ours, and
+                    // a second reset could reach the next stream the peer opens with this id.
+                    let reset_by_us = s.reset_handled.load(Ordering::SeqCst);
                     // Shut the stream's write side first: a write still on its way to the
                     // pending queue then fails instead of landing behind the reset.
                     self.unregister_stream(stream_identifier);
-                    if respond {
+                    if respond && !reset_by_us {
                         // RFC 8831 6.7, RFC 6525 5.1.2 A3: data written to the stream before
                         // now goes out before this side's reset. If any is still pending, queue
                         // the reset behind it, as `Stream::shutdown` does, so that its Sender's

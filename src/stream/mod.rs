@@ -75,7 +75,7 @@ pub struct Stream {
     pub(crate) read_shutdown: AtomicBool,
     pub(crate) write_shutdown: AtomicBool,
     // The reset was queued locally or the association retired this stream.
-    reset_handled: AtomicBool,
+    pub(crate) reset_handled: AtomicBool,
     pub(crate) unordered: AtomicBool,
     pub(crate) reliability_type: AtomicU8, //ReliabilityType,
     pub(crate) reliability_value: AtomicU32,

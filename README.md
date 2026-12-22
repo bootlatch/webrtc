@@ -1,3 +1,17 @@
+# dtls 0.17.4 with a limit on early records (bootlatch)
+
+The published `dtls` 0.17.4 crate (the first commit on this branch: the crates.io tree, published
+from webrtc-rs/webrtc `e3bc8a6`, path `dtls`), plus one change. bootlatch uses it through
+`[patch.crates-io]` until a dtls release has it.
+
+The change: records that arrive before their keys are made wait in a queue until the handshake
+is done. 0.17.4 put no limit on it, so a peer that never did the handshake could fill the memory.
+Now at most 64 records and 128 KiB of them are kept (`queue_early_packet` in `src/conn/mod.rs`)
+and further ones are dropped, as if they had been lost on the way. webrtc-rs/rtc has the same kind
+of limit since `1cc463d`. Test: `test_early_records_are_bounded` in `src/conn/conn_test.rs`.
+
+---
+
 <h1 align="center">
  <a href="https://webrtc.rs"><img src="./doc/webrtc.rs.png" alt="WebRTC.rs"></a>
  <br>

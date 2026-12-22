@@ -803,7 +803,8 @@ async fn test_reset_requests_are_bounded() {
     assert_eq!(reply.len(), 0, "no request is due yet");
     assert!(a.streams.contains_key(&7));
     let reply = a.handle_data(&data_chunk(1003, 8)).await.unwrap();
-    assert_eq!(reply.len(), 1, "only the request that is due is answered");
+    // The answer, and this side's own reset of the stream.
+    assert_eq!(reply.len(), 2, "only the request that is due is answered");
     assert!(!a.streams.contains_key(&7));
     assert_eq!(a.reconfig_requests.len(), MAX_EARLY_RESETS - 1);
 
@@ -956,4 +957,20 @@ async fn test_unread_data_of_reset_streams_is_bounded() {
         assert_eq!(streams[48].read(&mut buf).await.unwrap(), 1);
     }
     assert_eq!(streams[48].read(&mut buf).await.unwrap(), 0);
+}
+
+/// The peer's reset overtook the last message of the stream. This side's reset must follow all
+/// the same, or the peer's data channel never finishes closing (RFC 8831 6.7).
+#[tokio::test]
+async fn test_held_reset_is_followed_by_own_reset() {
+    let (mut a, _channels) = established_association();
+    a.handle_data(&data_chunk(1001, 7)).await.unwrap();
+    let rsn = a.my_next_rsn;
+    a.handle_reconfig(&reset_request(1, 1002, vec![7]))
+        .await
+        .unwrap();
+    assert_eq!(a.my_next_rsn, rsn, "reset before the data was in");
+    a.handle_data(&data_chunk(1002, 7)).await.unwrap();
+    assert_eq!(a.my_next_rsn, rsn + 1);
+    assert_eq!(a.reconfigs.len(), 1);
 }

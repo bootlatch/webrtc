@@ -1094,8 +1094,7 @@ impl AssociationInternal {
             .cloned()
             .collect();
         for rst_req in due {
-            self.reset_streams_if_any(&rst_req, false, &mut reply)
-                .await?;
+            self.reset_streams_if_any(&rst_req, &mut reply).await?;
         }
 
         let has_packet_loss = !self.payload_queue.is_empty();
@@ -1875,7 +1874,7 @@ impl AssociationInternal {
                 self.reconfig_requests
                     .insert(p.reconfig_request_sequence_number, p.clone());
             }
-            self.reset_streams_if_any(p, true, reply).await?;
+            self.reset_streams_if_any(p, reply).await?;
             Ok(())
         } else if let Some(p) = raw.as_any().downcast_ref::<ParamReconfigResponse>() {
             self.reconfigs.remove(&p.reconfig_response_sequence_number);
@@ -1910,7 +1909,6 @@ impl AssociationInternal {
     async fn reset_streams_if_any(
         &mut self,
         p: &ParamOutgoingResetRequest,
-        respond: bool,
         reply: &mut Vec<Packet>,
     ) -> Result<()> {
         let mut result = ReconfigResult::SuccessPerformed;
@@ -1933,7 +1931,7 @@ impl AssociationInternal {
                     // Shut the stream's write side first: a write still on its way to the
                     // pending queue then fails instead of landing behind the reset.
                     self.retire_stream(stream_identifier).await;
-                    if respond && !reset_by_us {
+                    if !reset_by_us {
                         // RFC 8831 6.7, RFC 6525 5.1.2 A3: data written to the stream before
                         // now goes out before this side's reset. If any is still pending, queue
                         // the reset behind it, as `Stream::shutdown` does, so that its Sender's

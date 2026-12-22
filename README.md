@@ -1,11 +1,10 @@
-# webrtc-sctp 0.17.4 with a fix for the answer to a stream reset (bootlatch)
+# webrtc-sctp 0.17.4 with bootlatch's fixes
 
 The published `webrtc-sctp` 0.17.4 crate (the first commit on this branch: the crates.io
-tree, published from webrtc-rs/webrtc `e3bc8a6`, path `sctp`), plus one change. bootlatch uses
-it through `[patch.crates-io]` until a webrtc-sctp release has a fix for
-webrtc-rs/webrtc#961 (open upstream, reported by someone else, same defect).
+tree, published from webrtc-rs/webrtc `e3bc8a6`, path `sctp`), plus the changes below. bootlatch
+uses it through `[patch.crates-io]` until a webrtc-sctp release has them.
 
-The change: when the peer resets a stream (closes a data channel), this side answers with its
+The first change (webrtc-rs/webrtc#961, open upstream, reported by someone else, same defect): when the peer resets a stream (closes a data channel), this side answers with its
 own Outgoing SSN Reset Request (RFC 8831 6.7). 0.17.4 sent that answer at once, with Sender's
 Last Assigned TSN `my_next_tsn - 1`, while messages already written to the stream could still
 sit in the pending queue. They got their TSNs later, above the answer's, so the peer counted
@@ -35,6 +34,24 @@ runs, passes 20 of 20 with the change). `cargo test --lib` otherwise as on 0.17.
 `fuzz_artifact_test` fails because the published crate has no fuzz artifacts, and
 `test_assoc_unreliable_rexmit_unordered_fragment` failed once in 25 full runs both with and
 without the change.
+
+A second change bounds the stream resets a peer can make this side hold
+(`MAX_EARLY_RESETS` and `MAX_UNANSWERED_RESETS` in `src/association/association_internal.rs`).
+0.17.4 stored every reset request whose data had not arrived, without a limit, and answered all of
+them again for each TSN that arrived. Now at most 16 are held, a held one is answered again only
+once its data is in, and a request past the limit is dropped like a lost packet, so the peer sends
+it again. Of this side's own requests at most 64 stay queued for retransmission. webrtc-rs/rtc
+`249fa0d` has a similar limit. Test: `test_reset_requests_are_bounded` in
+`src/association/association_internal/association_internal_test.rs`.
+
+A third change makes the receive window count what a peer's chunks cost. 0.17.4 counted user data
+only, so a message of one-byte fragments could hold about a million of them, each compared with
+all the others. Now a held chunk counts for at least 256 bytes (as in webrtc-rs/rtc `eb8a8a7`).
+Two ways around the window are closed with it: with a full window, chunks that fill a gap are
+taken only up to the window's size once more, and a chunk more than 8192 TSNs ahead of the
+cumulative TSN is dropped (`MAX_TSN_AHEAD` in `src/queue/payload_queue.rs`). The payload queue, which
+only tracks TSNs, no longer keeps a second reference to the data. Test:
+`test_small_and_early_chunks_are_bounded`, next to the one above.
 
 The branch is `bootlatch/webrtc-sctp-0.17.4`, without the old project name the other fork
 branches still carry.

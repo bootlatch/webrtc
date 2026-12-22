@@ -520,6 +520,11 @@ impl Stream {
         reassembly_queue.get_num_bytes()
     }
 
+    /// What the chunks held in the reassembly queue count against the receive window.
+    pub(crate) async fn receive_window_charge(&self) -> usize {
+        self.reassembly_queue.lock().await.charge
+    }
+
     /// get_state atomically returns the state of the Association.
     fn get_state(&self) -> AssociationState {
         self.state.load(Ordering::SeqCst).into()

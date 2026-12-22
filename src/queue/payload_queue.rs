@@ -8,6 +8,11 @@ use crate::chunk::chunk_payload_data::ChunkPayloadData;
 use crate::chunk::chunk_selective_ack::GapAckBlock;
 use crate::util::*;
 
+/// How far ahead of the cumulative TSN a received chunk may be. The queue keeps an entry per TSN
+/// until the ones before it arrive, whether or not the receive window counts the chunk. The
+/// window and its headroom hold as many chunks at the default size of 1 MiB.
+pub(crate) const MAX_TSN_AHEAD: u32 = 8192;
+
 #[derive(Default, Debug)]
 pub(crate) struct PayloadQueue {
     pub(crate) length: Arc<AtomicUsize>,
@@ -28,6 +33,7 @@ impl PayloadQueue {
 
     pub(crate) fn can_push(&self, p: &ChunkPayloadData, cumulative_tsn: u32) -> bool {
         !(self.chunk_map.contains_key(&p.tsn) || sna32lte(p.tsn, cumulative_tsn))
+            && p.tsn.wrapping_sub(cumulative_tsn) <= MAX_TSN_AHEAD
     }
 
     pub(crate) fn push_no_check(&mut self, p: ChunkPayloadData) {

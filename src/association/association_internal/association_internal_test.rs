@@ -821,3 +821,47 @@ async fn test_reset_requests_are_bounded() {
     assert!(a.reconfigs.contains_key(&(first + 499)), "newest kept");
     assert!(!a.reconfigs.contains_key(&first), "oldest dropped");
 }
+
+/// However small or far ahead its chunks are, a peer cannot make an association hold more than
+/// the receive window and its headroom allow.
+#[tokio::test]
+async fn test_small_and_early_chunks_are_bounded() {
+    const SENT: u32 = 50_000;
+    let endless = |tsn: u32| ChunkPayloadData {
+        beginning_fragment: tsn == 1001,
+        ending_fragment: false,
+        ..data_chunk(tsn, 0)
+    };
+    // One message that never ends, in order.
+    let in_order = |i: u32| endless(1001 + i);
+    // The same behind a gap at TSN 1001 and below a chunk that came first, so that every
+    // further one fills a gap.
+    let below_the_highest = |i: u32| endless(if i == 0 { 9000 } else { 1001 + i });
+    // Behind a gap, with a sequence number the stream has passed: never held for the stream.
+    let stale = |i: u32| ChunkPayloadData {
+        stream_sequence_number: 40_000,
+        ..data_chunk(1002 + i, 0)
+    };
+    let cases: [(&str, &dyn Fn(u32) -> ChunkPayloadData); 3] = [
+        ("in order", &in_order),
+        ("below the highest TSN", &below_the_highest),
+        ("stale", &stale),
+    ];
+    for (name, chunk) in cases {
+        let (mut a, _channels) = established_association();
+        for i in 0..SENT {
+            a.handle_data(&chunk(i)).await.unwrap();
+        }
+        let held = match a.streams.get(&0) {
+            Some(s) => {
+                let queue = s.reassembly_queue.lock().await;
+                queue.ordered.iter().map(|set| set.chunks.len()).sum()
+            }
+            None => 0,
+        };
+        assert!(held <= 8192, "{name}: {held} chunks held");
+        let tracked = a.payload_queue.len();
+        assert!(tracked <= 8192, "{name}: {tracked} TSNs tracked");
+        assert_eq!(a.payload_queue.get_num_bytes(), 0, "{name}");
+    }
+}

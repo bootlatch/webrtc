@@ -8,6 +8,7 @@ use super::*;
 use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
 use crate::param::param_type::ParamType;
 use crate::param::param_unrecognized::ParamUnrecognized;
+use crate::queue::reassembly_queue::chunk_charge;
 
 /// Most Outgoing SSN Reset Requests held because their Sender's Last Assigned TSN has not arrived
 /// yet. RFC 6525 5.1.1 allows a peer one request in flight; pion and webrtc-rs 0.17 send more.
@@ -959,19 +960,30 @@ impl AssociationInternal {
         self.stats.inc_datas();
 
         let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
+        // The payload queue only tracks which TSNs arrived. The user data is held, and counted
+        // against the receive window, by the stream's reassembly queue alone.
+        let received = || ChunkPayloadData {
+            user_data: Bytes::new(),
+            ..d.clone()
+        };
         let mut stream_handle_data = false;
         if can_push {
             if let Some(_s) = self.get_or_create_stream(d.stream_identifier) {
                 if self.get_my_receiver_window_credit().await > 0 {
                     // Pass the new chunk to stream level as soon as it arrives
-                    self.payload_queue.push(d.clone(), self.peer_last_tsn);
+                    self.payload_queue.push(received(), self.peer_last_tsn);
                     stream_handle_data = true;
                 } else {
-                    // Receive buffer is full
+                    // Receive buffer is full. A chunk that fills a gap is still taken, since it
+                    // may be what makes the held data readable, but not past the size of the
+                    // buffer once more: a peer can leave any number of gaps.
+                    let has_headroom = self.receive_buffer_in_use().await
+                        + chunk_charge(d.user_data.len())
+                        <= 2 * self.max_receive_buffer_size as usize;
                     if let Some(last_tsn) = self.payload_queue.get_last_tsn_received() {
-                        if sna32lt(d.tsn, *last_tsn) {
+                        if sna32lt(d.tsn, *last_tsn) && has_headroom {
                             log::debug!("[{}] receive buffer full, but accepted as this is a missing chunk with tsn={} ssn={}", self.name, d.tsn, d.stream_sequence_number);
-                            self.payload_queue.push(d.clone(), self.peer_last_tsn);
+                            self.payload_queue.push(received(), self.peer_last_tsn);
                             stream_handle_data = true; //s.handle_data(d.clone());
                         }
                     } else {
@@ -1063,12 +1075,16 @@ impl AssociationInternal {
     }
 
     pub(crate) async fn get_my_receiver_window_credit(&self) -> u32 {
-        let mut bytes_queued = 0;
-        for s in self.streams.values() {
-            bytes_queued += s.get_num_bytes_in_reassembly_queue().await as u32;
-        }
+        self.max_receive_buffer_size
+            .saturating_sub(self.receive_buffer_in_use().await as u32)
+    }
 
-        self.max_receive_buffer_size.saturating_sub(bytes_queued)
+    async fn receive_buffer_in_use(&self) -> usize {
+        let mut in_use = 0;
+        for s in self.streams.values() {
+            in_use += s.receive_window_charge().await;
+        }
+        in_use
     }
 
     pub(crate) fn open_stream(
@@ -1800,7 +1816,10 @@ impl AssociationInternal {
                         .reconfig_requests
                         .contains_key(&p.reconfig_request_sequence_number)
                 {
-                    log::debug!("[{}] too many early reset requests, dropping one", self.name);
+                    log::debug!(
+                        "[{}] too many early reset requests, dropping one",
+                        self.name
+                    );
                     return Ok(());
                 }
                 self.reconfig_requests

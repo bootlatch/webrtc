@@ -82,6 +82,10 @@ pub struct AssociationInternal {
     stored_cookie_echo: Option<ChunkCookieEcho>,
 
     streams: HashMap<u16, Arc<Stream>>,
+    /// Streams that were reset with data the application had not read, oldest first, and what
+    /// that data counted against the receive window.
+    retired_streams: VecDeque<(Weak<Stream>, usize)>,
+    retired_charge: usize,
 
     close_loop_ch_tx: Option<broadcast::Sender<()>>,
     accept_ch_tx: mpsc::Sender<Arc<Stream>>,
@@ -194,6 +198,8 @@ impl AssociationInternal {
             stored_init: None,
             stored_cookie_echo: None,
             streams: HashMap::new(),
+            retired_streams: VecDeque::new(),
+            retired_charge: 0,
             close_loop_ch_tx: Some(close_loop_ch_tx),
             accept_ch_tx,
             handshake_completed_ch_tx,
@@ -341,6 +347,48 @@ impl AssociationInternal {
         let s = self.streams.remove(&stream_identifier);
         if let Some(s) = s {
             s.on_unregister();
+        }
+    }
+
+    /// Un-registers a stream the peer reset. The application may still read what had arrived,
+    /// but that no longer counts against the receive window, so it gets a budget of the same size:
+    /// past it, the streams reset longest ago lose what is unread. Else a peer could fill and
+    /// reset one stream after the other.
+    async fn retire_stream(&mut self, stream_identifier: u16) {
+        let Some(s) = self.streams.get(&stream_identifier).cloned() else {
+            return;
+        };
+        self.unregister_stream(stream_identifier);
+        let charge = s.receive_window_charge().await;
+        if charge == 0 {
+            return;
+        }
+        self.retired_charge += charge;
+        self.retired_streams.push_back((Arc::downgrade(&s), charge));
+        let budget = self.max_receive_buffer_size as usize;
+        if self.retired_charge <= budget {
+            return;
+        }
+
+        // Count again first: the application may have read or dropped streams since.
+        self.retired_charge = 0;
+        for (s, _) in std::mem::take(&mut self.retired_streams) {
+            let charge = match s.upgrade() {
+                Some(s) => s.receive_window_charge().await,
+                None => 0,
+            };
+            if charge > 0 {
+                self.retired_charge += charge;
+                self.retired_streams.push_back((s, charge));
+            }
+        }
+        while self.retired_charge > budget && self.retired_streams.len() > 1 {
+            if let Some((oldest, charge)) = self.retired_streams.pop_front() {
+                self.retired_charge -= charge;
+                if let Some(oldest) = oldest.upgrade() {
+                    oldest.discard_unread().await;
+                }
+            }
         }
     }
 
@@ -692,11 +740,13 @@ impl AssociationInternal {
         // is set initially by taking the peer's initial TSN,
         // received in the INIT or INIT ACK chunk, and
         // subtracting one from it.
-        self.peer_last_tsn = if i.initial_tsn == 0 {
-            u32::MAX
-        } else {
-            i.initial_tsn - 1
-        };
+        let peer_last_tsn = i.initial_tsn.wrapping_sub(1);
+        if peer_last_tsn != self.peer_last_tsn {
+            // TSNs that arrived ahead of another start would stay tracked for good, and every
+            // further INIT would let the peer add as many again.
+            self.payload_queue = PayloadQueue::new(Arc::new(AtomicUsize::new(0)));
+        }
+        self.peer_last_tsn = peer_last_tsn;
 
         for param in &i.params {
             if let Some(v) = param.as_any().downcast_ref::<ParamSupportedExtensions>() {
@@ -1012,10 +1062,11 @@ impl AssociationInternal {
         }
 
         self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
+            .await
     }
 
     /// A common routine for handle_data and handle_forward_tsn routines
-    fn handle_peer_last_tsn_and_acknowledgement(
+    async fn handle_peer_last_tsn_and_acknowledgement(
         &mut self,
         sack_immediately: bool,
     ) -> Result<Vec<Packet>> {
@@ -1043,7 +1094,8 @@ impl AssociationInternal {
             .cloned()
             .collect();
         for rst_req in due {
-            self.reset_streams_if_any(&rst_req, false, &mut reply)?;
+            self.reset_streams_if_any(&rst_req, false, &mut reply)
+                .await?;
         }
 
         let has_packet_loss = !self.payload_queue.is_empty();
@@ -1750,11 +1802,9 @@ impl AssociationInternal {
         //   its cumulative TSN point to the value carried in the FORWARD TSN
         //   chunk,
 
-        // Advance peer_last_tsn
-        while sna32lt(self.peer_last_tsn, c.new_cumulative_tsn) {
-            self.payload_queue.pop(self.peer_last_tsn + 1); // may not exist
-            self.peer_last_tsn += 1;
-        }
+        // Advance peer_last_tsn. Not one by one: the peer may name a TSN 2^31 - 1 ahead.
+        self.payload_queue.pop_through(c.new_cumulative_tsn);
+        self.peer_last_tsn = c.new_cumulative_tsn;
 
         // Report new peer_last_tsn value and abandoned largest SSN value to
         // corresponding streams so that the abandoned chunks can be removed
@@ -1775,7 +1825,7 @@ impl AssociationInternal {
                 .await;
         }
 
-        self.handle_peer_last_tsn_and_acknowledgement(false)
+        self.handle_peer_last_tsn_and_acknowledgement(false).await
     }
 
     async fn send_reset_request(&mut self, stream_identifier: u16) -> Result<()> {
@@ -1825,7 +1875,7 @@ impl AssociationInternal {
                 self.reconfig_requests
                     .insert(p.reconfig_request_sequence_number, p.clone());
             }
-            self.reset_streams_if_any(p, true, reply)?;
+            self.reset_streams_if_any(p, true, reply).await?;
             Ok(())
         } else if let Some(p) = raw.as_any().downcast_ref::<ParamReconfigResponse>() {
             self.reconfigs.remove(&p.reconfig_response_sequence_number);
@@ -1857,7 +1907,7 @@ impl AssociationInternal {
         self.reconfigs.insert(rsn, c);
     }
 
-    fn reset_streams_if_any(
+    async fn reset_streams_if_any(
         &mut self,
         p: &ParamOutgoingResetRequest,
         respond: bool,
@@ -1882,7 +1932,7 @@ impl AssociationInternal {
                     let reset_by_us = s.reset_handled.load(Ordering::SeqCst);
                     // Shut the stream's write side first: a write still on its way to the
                     // pending queue then fails instead of landing behind the reset.
-                    self.unregister_stream(stream_identifier);
+                    self.retire_stream(stream_identifier).await;
                     if respond && !reset_by_us {
                         // RFC 8831 6.7, RFC 6525 5.1.2 A3: data written to the stream before
                         // now goes out before this side's reset. If any is still pending, queue

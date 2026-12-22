@@ -53,6 +53,19 @@ cumulative TSN is dropped (`MAX_TSN_AHEAD` in `src/queue/payload_queue.rs`). The
 only tracks TSNs, no longer keeps a second reference to the data. Test:
 `test_small_and_early_chunks_are_bounded`, next to the one above.
 
+A fourth change closes ways around these limits:
+
+- A FORWARD TSN chunk may name a TSN 2^31 - 1 ahead, and 0.17.4 walked there one by one, which kept
+  a thread busy for seconds per chunk. Test: `test_forward_tsn_far_ahead_is_cheap`.
+- Each INIT before the COOKIE ECHO may name another first TSN. The TSNs tracked for the one before
+  stayed. Now they are dropped. Test: `test_repeated_init_is_bounded`.
+- What the application has not read of a stream the peer reset is outside the receive window. A
+  peer that filled and reset one stream after the other piled it up. Now it has a budget of the
+  window's size, and past it the streams reset longest ago lose what is unread. Test:
+  `test_unread_data_of_reset_streams_is_bounded`.
+
+Not proposed upstream yet. The tests are next to the two above.
+
 The branch is `bootlatch/webrtc-sctp-0.17.4`, without the old project name the other fork
 branches still carry.
 

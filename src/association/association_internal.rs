@@ -9,6 +9,13 @@ use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
 use crate::param::param_type::ParamType;
 use crate::param::param_unrecognized::ParamUnrecognized;
 
+/// Most Outgoing SSN Reset Requests held because their Sender's Last Assigned TSN has not arrived
+/// yet. RFC 6525 5.1.1 allows a peer one request in flight; pion and webrtc-rs 0.17 send more.
+const MAX_EARLY_RESETS: usize = 16;
+
+/// Most of this side's own reset requests kept for retransmission until the peer answers them.
+const MAX_UNANSWERED_RESETS: usize = 64;
+
 pub struct AssociationInternal {
     pub(crate) name: String,
     pub(crate) state: Arc<AtomicU8>,
@@ -429,7 +436,7 @@ impl AssociationInternal {
                     })),
                     ..Default::default()
                 };
-                self.reconfigs.insert(rsn, c.clone()); // store in the map for retransmission
+                self.keep_for_retransmission(rsn, c.clone());
 
                 let p = self.create_packet(vec![Box::new(c)]);
                 raw_packets.push(p);
@@ -1013,12 +1020,18 @@ impl AssociationInternal {
         while self.payload_queue.pop(self.peer_last_tsn + 1).is_some() {
             self.peer_last_tsn += 1;
             log::debug!("[{}] peer_last_tsn = {}", self.name, self.peer_last_tsn);
+        }
 
-            let rst_reqs: Vec<ParamOutgoingResetRequest> =
-                self.reconfig_requests.values().cloned().collect();
-            for rst_req in rst_reqs {
-                self.reset_streams_if_any(&rst_req, false, &mut reply)?;
-            }
+        // Perform the held reset requests whose data has all arrived. The others were answered
+        // "In progress" when they came in and get no further answer until then.
+        let due: Vec<ParamOutgoingResetRequest> = self
+            .reconfig_requests
+            .values()
+            .filter(|r| sna32lte(r.sender_last_tsn, self.peer_last_tsn))
+            .cloned()
+            .collect();
+        for rst_req in due {
+            self.reset_streams_if_any(&rst_req, false, &mut reply)?;
         }
 
         let has_packet_loss = !self.payload_queue.is_empty();
@@ -1778,8 +1791,21 @@ impl AssociationInternal {
         reply: &mut Vec<Packet>,
     ) -> Result<()> {
         if let Some(p) = raw.as_any().downcast_ref::<ParamOutgoingResetRequest>() {
-            self.reconfig_requests
-                .insert(p.reconfig_request_sequence_number, p.clone());
+            if sna32gt(p.sender_last_tsn, self.peer_last_tsn) {
+                // Held until the data sent before the reset has arrived. Past the limit the
+                // request is dropped like a lost packet, so the peer sends it again: any answer
+                // would make a pion or webrtc-rs 0.17 peer forget it.
+                if self.reconfig_requests.len() >= MAX_EARLY_RESETS
+                    && !self
+                        .reconfig_requests
+                        .contains_key(&p.reconfig_request_sequence_number)
+                {
+                    log::debug!("[{}] too many early reset requests, dropping one", self.name);
+                    return Ok(());
+                }
+                self.reconfig_requests
+                    .insert(p.reconfig_request_sequence_number, p.clone());
+            }
             self.reset_streams_if_any(p, true, reply)?;
             Ok(())
         } else if let Some(p) = raw.as_any().downcast_ref::<ParamReconfigResponse>() {
@@ -1793,6 +1819,23 @@ impl AssociationInternal {
         } else {
             Err(Error::ErrParameterType)
         }
+    }
+
+    /// Keeps one of this side's reset requests until the peer answers it. A peer that never
+    /// answers would make the map, and with it every retransmission, grow with each stream it
+    /// opens and resets, so past the limit the oldest request is no longer retransmitted.
+    fn keep_for_retransmission(&mut self, rsn: u32, c: ChunkReconfig) {
+        if self.reconfigs.len() >= MAX_UNANSWERED_RESETS {
+            let oldest = self
+                .reconfigs
+                .keys()
+                .copied()
+                .max_by_key(|kept| rsn.wrapping_sub(*kept));
+            if let Some(oldest) = oldest {
+                self.reconfigs.remove(&oldest);
+            }
+        }
+        self.reconfigs.insert(rsn, c);
     }
 
     fn reset_streams_if_any(
@@ -1870,7 +1913,7 @@ impl AssociationInternal {
                 ..Default::default()
             };
 
-            self.reconfigs.insert(rsn, c.clone()); // store in the map for retransmission
+            self.keep_for_retransmission(rsn, c.clone());
 
             let p = self.create_packet(vec![Box::new(c)]);
             reply.push(p);

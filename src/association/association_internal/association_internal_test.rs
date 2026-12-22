@@ -718,3 +718,106 @@ async fn test_read_shutdown_releases_receive_window() {
     s.handle_forward_tsn_for_ordered(0).await;
     assert_eq!(a.get_my_receiver_window_credit().await, original);
 }
+
+/// An association right after the SCTP handshake; the receivers keep its channels open.
+#[allow(clippy::type_complexity)]
+fn established_association() -> (
+    AssociationInternal,
+    (
+        broadcast::Receiver<()>,
+        mpsc::Receiver<Arc<Stream>>,
+        mpsc::Receiver<Option<Error>>,
+        mpsc::Receiver<()>,
+    ),
+) {
+    let (close_tx, close_rx) = broadcast::channel(1);
+    let (accept_tx, accept_rx) = mpsc::channel(1024);
+    let (handshake_tx, handshake_rx) = mpsc::channel(1);
+    let (awake_tx, awake_rx) = mpsc::channel(1);
+    let mut a = AssociationInternal::new(
+        Config {
+            net_conn: Arc::new(DumbConn {}),
+            max_receive_buffer_size: 0,
+            max_message_size: 0,
+            mtu: 0,
+            name: "server".to_owned(),
+            local_port: 5000,
+            remote_port: 5000,
+        },
+        close_tx,
+        accept_tx,
+        handshake_tx,
+        Arc::new(awake_tx),
+    );
+    a.set_state(AssociationState::Established);
+    a.peer_last_tsn = 1000;
+    (a, (close_rx, accept_rx, handshake_rx, awake_rx))
+}
+
+fn reset_request(rsn: u32, sender_last_tsn: u32, streams: Vec<u16>) -> ChunkReconfig {
+    ChunkReconfig {
+        param_a: Some(Box::new(ParamOutgoingResetRequest {
+            reconfig_request_sequence_number: rsn,
+            reconfig_response_sequence_number: 0,
+            sender_last_tsn,
+            stream_identifiers: streams,
+        })),
+        param_b: None,
+    }
+}
+
+fn data_chunk(tsn: u32, stream_identifier: u16) -> ChunkPayloadData {
+    ChunkPayloadData {
+        tsn,
+        stream_identifier,
+        beginning_fragment: true,
+        ending_fragment: true,
+        payload_type: PayloadProtocolIdentifier::Binary,
+        user_data: Bytes::from_static(b"x"),
+        ..Default::default()
+    }
+}
+
+/// A peer controls how many reset requests wait for data that has not arrived, and how many of
+/// ours it leaves unanswered. Neither may grow without a limit, and a held request is answered
+/// again only once it is due.
+#[tokio::test]
+async fn test_reset_requests_are_bounded() {
+    let (mut a, _channels) = established_association();
+    a.handle_data(&data_chunk(1001, 7)).await.unwrap();
+
+    // Due once TSN 1003 is in.
+    let reply = a
+        .handle_reconfig(&reset_request(1, 1003, vec![7]))
+        .await
+        .unwrap();
+    assert_eq!(reply.len(), 1, "in progress");
+    for rsn in 2..1000 {
+        a.handle_reconfig(&reset_request(rsn, 1_000_000, vec![]))
+            .await
+            .unwrap();
+    }
+    assert_eq!(a.reconfig_requests.len(), MAX_EARLY_RESETS);
+
+    let reply = a.handle_data(&data_chunk(1002, 8)).await.unwrap();
+    assert_eq!(reply.len(), 0, "no request is due yet");
+    assert!(a.streams.contains_key(&7));
+    let reply = a.handle_data(&data_chunk(1003, 8)).await.unwrap();
+    assert_eq!(reply.len(), 1, "only the request that is due is answered");
+    assert!(!a.streams.contains_key(&7));
+    assert_eq!(a.reconfig_requests.len(), MAX_EARLY_RESETS - 1);
+
+    // Streams opened and reset by a peer that never answers our own resets.
+    let first = a.my_next_rsn;
+    for i in 0..500 {
+        let (tsn, id) = (1004 + i, 100 + i as u16);
+        a.handle_data(&data_chunk(tsn, id)).await.unwrap();
+        a.handle_reconfig(&reset_request(5000 + i, tsn, vec![id]))
+            .await
+            .unwrap();
+    }
+    assert_eq!(a.my_next_rsn, first + 500, "each stream was reset");
+    assert_eq!(a.reconfigs.len(), MAX_UNANSWERED_RESETS);
+    assert!(a.reconfigs.contains_key(&(first + 499)), "newest kept");
+    assert!(!a.reconfigs.contains_key(&first), "oldest dropped");
+}

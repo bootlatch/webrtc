@@ -1,3 +1,17 @@
+# webrtc 0.17.5 with one fix for closing (bootlatch)
+
+The published `webrtc` 0.17.5 crate (the first commit on this branch: the crates.io tree, published
+from webrtc-rs/webrtc `ab3e6def`, path `webrtc`), plus one change. bootlatch uses it through
+`[patch.crates-io]` until a webrtc release has it.
+
+`RTCPeerConnection::close()` tells the task that runs the connection's operations to stop. In 0.17.5
+that task looks at it only between two operations. Now closing ends the running operation too, for
+example the start of the transports during a handshake.
+Test: `test_operations_close_ends_a_running_operation` in
+`src/peer_connection/operation/operation_test.rs`. It fails on 0.17.5 as published.
+
+---
+
 <h1 align="center">
  <a href="https://webrtc.rs"><img src="https://raw.githubusercontent.com/webrtc-rs/webrtc/master/doc/webrtc.rs.png" alt="WebRTC.rs"></a>
  <br>

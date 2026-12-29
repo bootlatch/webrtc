@@ -121,7 +121,14 @@ impl Operations {
                 result = ops_rx.recv() => {
                     if let Some(mut f) = result {
                         length.fetch_sub(1, Ordering::SeqCst);
-                        if f.0().await {
+                        // An operation may wait for the remote, for example for its part of
+                        // the DTLS handshake. Closing ends it, and dropping it frees what it
+                        // holds.
+                        let requeue = tokio::select! {
+                            _ = close_rx.recv() => break,
+                            requeue = f.0() => requeue,
+                        };
+                        if requeue {
                             // Requeue this operation
                             let _ = Operations::enqueue_inner(f, &ops_tx, &length);
                         }

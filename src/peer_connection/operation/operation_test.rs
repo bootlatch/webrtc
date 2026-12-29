@@ -45,3 +45,37 @@ async fn test_operations_done() -> Result<()> {
 
     Ok(())
 }
+
+/// Closing ends an operation that is still waiting, and drops what it holds.
+#[tokio::test]
+async fn test_operations_close_ends_a_running_operation() -> Result<()> {
+    let ops = Operations::new();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let held = Arc::new(());
+    let h = Arc::clone(&held);
+    ops.enqueue(Operation::new(
+        move || {
+            let _ = started_tx.send(());
+            let h = Arc::clone(&h);
+            Box::pin(async move {
+                std::future::pending::<()>().await;
+                drop(h);
+                false
+            })
+        },
+        "test_operations_close_ends_a_running_operation",
+    ))
+    .await?;
+    started_rx.recv().await;
+
+    ops.close().await?;
+    let ended = async {
+        while Arc::strong_count(&held) > 1 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), ended).await;
+    assert!(ended.is_ok(), "the operation is still there");
+
+    Ok(())
+}
